@@ -41,6 +41,9 @@ pub(crate) const ASN1_ENUMERATED: u8 = 0x0a;
 /// ASN.1 bit string
 pub(crate) const ASN1_BIT_STRING: u8 = 0x03;
 
+/// ASN.1 boolean
+pub(crate) const ASN1_BOOLEAN: u8 = 0x01;
+
 /// Allowing byte data to be converted to [Sequence](https://docs.rs/asn1_der/0.7.2/asn1_der/typed/struct.Sequence.html)
 pub trait TryIntoSequence<'d> {
     /// Converting asn1_der::err
@@ -115,6 +118,26 @@ pub(crate) fn asn1_encode_bit_string(data: &[u8]) -> Result<Bytes, OcspError> {
     let len = asn1_encode_length(data.len())?;
     tlv.extend(len);
     tlv.extend(data);
+    Ok(tlv)
+}
+
+/// Packing an explicitly tagged value into ASN.1 DER
+/// the outer context tag wraps a complete tlv of the inner tag, as used by
+/// `[0] EXPLICIT` style optional components
+pub(crate) fn asn1_encode_explicit(
+    tag: u8,
+    inner_tag: u8,
+    content: &[u8],
+) -> Result<Bytes, OcspError> {
+    let mut inner = vec![inner_tag];
+    let len = asn1_encode_length(content.len())?;
+    inner.extend(len);
+    inner.extend(content);
+
+    let mut tlv = vec![tag];
+    let len = asn1_encode_length(inner.len())?;
+    tlv.extend(len);
+    tlv.extend(inner);
     Ok(tlv)
 }
 

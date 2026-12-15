@@ -92,7 +92,7 @@ pub const OCSP_EXT_ARCHIVE_CUTOFF_NAME: &str = "id-pkix-ocsp 6";
 // crl entry 1
 pub(crate) const OCSP_EXT_CRL_REASON_ID: usize = 4;
 /// ocsp crl reason extension bytes in DER
-pub const OCSP_EXT_CRL_REASON_HEX: [u8; 4] = [0x02, 0x05, 0x1d, 0x15];
+pub const OCSP_EXT_CRL_REASON_HEX: [u8; 3] = [0x55, 0x1d, 0x15];
 /// ocsp crl reason extension name dot notation
 pub const OCSP_EXT_CRL_REASON_DOT: &str = "2.5.29.21";
 /// ocsp crl reason extension name asn1 notation
@@ -101,7 +101,7 @@ pub const OCSP_EXT_CRL_REASON_NAME: &str = "id-ce 21";
 // crl entry 2
 pub(crate) const OCSP_EXT_INVALID_DATE_ID: usize = 5;
 /// ocsp invalid date extension bytes in DER
-pub const OCSP_EXT_INVALID_DATE_HEX: [u8; 4] = [0x02, 0x05, 0x1d, 0x18];
+pub const OCSP_EXT_INVALID_DATE_HEX: [u8; 3] = [0x55, 0x1d, 0x18];
 /// ocsp invalid date extension name dot notation
 pub const OCSP_EXT_INVALID_DATE_DOT: &str = "2.5.29.24";
 /// ocsp invalid date extension name asn1 notation
