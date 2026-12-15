@@ -20,6 +20,9 @@ pub struct OcspExtI {
     pub id: usize,
     /// extension variant
     pub ext: OcspExt,
+    /// whether the extension is critical, the RFC 5280 boolean, which defaults
+    /// to false
+    pub critical: bool,
 }
 
 impl OcspExtI {
@@ -34,12 +37,31 @@ impl OcspExtI {
         let list = raw.try_into()?;
         for i in 0..list.len() {
             let ext = list.get(i).map_err(OcspError::Asn1DecodingError)?;
-            let (id, ext) = OcspExt::parse_oneext(ext.raw())?;
-            r.push(OcspExtI { id, ext });
+            let (id, critical, ext) = OcspExt::parse_oneext(ext.raw())?;
+            r.push(OcspExtI { id, ext, critical });
         }
 
         trace!("{} extensions successfully decoded", r.len());
         Ok(r)
+    }
+
+    /// encode the extension to ASN.1 DER, writing its critical flag
+    ///
+    /// the extension is wrapped in the RFC 5280 extension envelope, a sequence of the
+    /// extension oid, the critical boolean and the extnValue octet string, which holds
+    /// the der of the extension syntax. The boolean is only written when the extension
+    /// is critical, since false is its default. The oid comes from the variant rather
+    /// than from the id field, so the encoding always matches the syntax
+    pub fn to_der(&self) -> Result<Bytes, OcspError> {
+        let ext_id = self.ext.oid_id();
+        let value = self.ext.value_der()?;
+        if self.critical {
+            trace!("Encoding critical extension {}", ext_id);
+        } else {
+            trace!("Encoding extension {}", ext_id);
+        }
+
+        ext_envelope(ext_id, self.critical, &value)
     }
 
     /// encode a list of extensions, wrapped in explicit tag
@@ -57,7 +79,7 @@ impl OcspExtI {
 
         let mut v = vec![];
         for e in ext_list {
-            v.extend(e.ext.to_der()?)
+            v.extend(e.to_der()?)
         }
 
         let len = asn1_encode_length(v.len())?;
@@ -134,8 +156,9 @@ pub enum OcspExt {
 }
 
 impl OcspExt {
-    /// pass in each sequence of extension, return OcspExt
-    fn parse_oneext(oneext: &[u8]) -> Result<(usize, Self), OcspError> {
+    /// pass in each sequence of extension, return the internal id, the critical
+    /// flag and the OcspExt
+    fn parse_oneext(oneext: &[u8]) -> Result<(usize, bool, Self), OcspError> {
         trace!("Parsing single extension {}", hex::encode(oneext));
         let oneext = oneext.try_into()?;
 
@@ -150,18 +173,18 @@ impl OcspExt {
             Some(v) => v,
         };
 
+        // every extension syntax is carried in the extnValue octet string, which may
+        // be preceded by the optional critical boolean
+        let (critical, value) = extn_value(&oneext)?;
+
         let r = match ext_id {
             OCSP_EXT_NONCE_ID => {
                 trace!("Found nonce extension");
-                OcspExt::Nonce {
-                    nonce: extn_value(&oneext)?,
-                }
+                OcspExt::Nonce { nonce: value }
             }
             OCSP_EXT_CRLREF_ID => {
                 trace!("Found crlref extension");
-                // the CrlID sequence is carried inside the extnValue octet string
-                let crl_id = extn_value(&oneext)?;
-                let crl_id = crl_id.try_into()?;
+                let crl_id = value.try_into()?;
                 let mut url = None;
                 let mut num = None;
                 let mut time = None;
@@ -195,8 +218,7 @@ impl OcspExt {
             }
             OCSP_EXT_RESP_TYPE_ID => {
                 trace!("Found acceptable response types extension");
-                let val = extn_value(&oneext)?;
-                let list = val.try_into()?;
+                let list = value.try_into()?;
                 let mut oids = Vec::with_capacity(list.len());
                 for k in 0..list.len() {
                     let o = list.get(k).map_err(OcspError::Asn1DecodingError)?;
@@ -211,114 +233,121 @@ impl OcspExt {
             }
             OCSP_EXT_ARCHIVE_CUTOFF_ID => {
                 trace!("Found archive cutoff extension");
-                OcspExt::ArchiveCutoff {
-                    time: extn_value_tagged(&oneext, ASN1_GENERALIZED_TIME, "Ext Archive Cutoff")?,
-                }
+                check_tag(&value, ASN1_GENERALIZED_TIME, "Ext Archive Cutoff")?;
+                OcspExt::ArchiveCutoff { time: value }
             }
             OCSP_EXT_CRL_REASON_ID => {
                 trace!("Found crl reason extension");
-                OcspExt::CrlReasonCode {
-                    reason: extn_value_tagged(&oneext, ASN1_ENUMERATED, "Ext Crl Reason")?,
-                }
+                check_tag(&value, ASN1_ENUMERATED, "Ext Crl Reason")?;
+                OcspExt::CrlReasonCode { reason: value }
             }
             OCSP_EXT_INVALID_DATE_ID => {
                 trace!("Found invalid date extension");
-                OcspExt::InvalidDate {
-                    time: extn_value_tagged(&oneext, ASN1_GENERALIZED_TIME, "Ext Invalid Date")?,
-                }
+                check_tag(&value, ASN1_GENERALIZED_TIME, "Ext Invalid Date")?;
+                OcspExt::InvalidDate { time: value }
             }
             OCSP_EXT_SERVICE_LOCATOR_ID => {
                 trace!("Found service locator extension");
-                OcspExt::ServiceLocator {
-                    locator: extn_value_tagged(&oneext, ASN1_SEQUENCE, "Ext Service Locator")?,
-                }
+                check_tag(&value, ASN1_SEQUENCE, "Ext Service Locator")?;
+                OcspExt::ServiceLocator { locator: value }
             }
             OCSP_EXT_PREF_SIG_ALGS_ID => {
                 trace!("Found preferred signature algorithms extension");
-                OcspExt::PrefSigAlgs {
-                    algs: extn_value_tagged(&oneext, ASN1_SEQUENCE, "Ext Pref Sig Algs")?,
-                }
+                check_tag(&value, ASN1_SEQUENCE, "Ext Pref Sig Algs")?;
+                OcspExt::PrefSigAlgs { algs: value }
             }
             OCSP_EXT_EXTENDED_REVOKE_ID => {
                 trace!("Found extended revoke extension");
                 // RFC 6960 section 4.4.8, the syntax SHALL be NULL
-                extn_value_tagged(&oneext, ASN1_NULL, "Ext Extended Revoke")?;
-
+                check_tag(&value, ASN1_NULL, "Ext Extended Revoke")?;
                 OcspExt::ExtRevocation
             }
             _ => return Err(OcspError::OcspExtUnknown),
         };
 
         trace!("One extension successfully decoded");
-        Ok((ext_id, r))
+        Ok((ext_id, critical, r))
     }
 
-    /// encode one extension to ASN.1 DER
-    ///
-    /// every extension is wrapped in the RFC 5280 extension envelope, a sequence of
-    /// the extension oid followed by the extnValue octet string, which holds the der
-    /// of the extension syntax
-    pub fn to_der(&self) -> Result<Bytes, OcspError> {
-        let (ext_id, value) = match self {
+    /// the internal oid id of the extension syntax
+    fn oid_id(&self) -> usize {
+        match self {
+            OcspExt::Nonce { .. } => OCSP_EXT_NONCE_ID,
+            OcspExt::CrlRef { .. } => OCSP_EXT_CRLREF_ID,
+            OcspExt::RespTypes { .. } => OCSP_EXT_RESP_TYPE_ID,
+            OcspExt::ArchiveCutoff { .. } => OCSP_EXT_ARCHIVE_CUTOFF_ID,
+            OcspExt::CrlReasonCode { .. } => OCSP_EXT_CRL_REASON_ID,
+            OcspExt::InvalidDate { .. } => OCSP_EXT_INVALID_DATE_ID,
+            OcspExt::ServiceLocator { .. } => OCSP_EXT_SERVICE_LOCATOR_ID,
+            OcspExt::PrefSigAlgs { .. } => OCSP_EXT_PREF_SIG_ALGS_ID,
+            OcspExt::ExtRevocation => OCSP_EXT_EXTENDED_REVOKE_ID,
+        }
+    }
+
+    /// the der of the extension syntax, as carried inside the extnValue octet string
+    fn value_der(&self) -> Result<Bytes, OcspError> {
+        Ok(match self {
             OcspExt::Nonce { nonce } => {
                 trace!("Encoding nonce extension");
-                (OCSP_EXT_NONCE_ID, nonce.clone())
+                nonce.clone()
             }
             OcspExt::CrlRef { url, num, time } => {
                 trace!("Encoding crl ref extension");
-                (OCSP_EXT_CRLREF_ID, crl_ref_to_der(url, num, time)?)
+                crl_ref_to_der(url, num, time)?
             }
             OcspExt::RespTypes { oids } => {
                 trace!("Encoding acceptable response types extension");
-                (OCSP_EXT_RESP_TYPE_ID, oid_seq_to_der(oids)?)
+                oid_seq_to_der(oids)?
             }
             OcspExt::ArchiveCutoff { time } => {
                 trace!("Encoding archive cutoff extension");
-                (OCSP_EXT_ARCHIVE_CUTOFF_ID, time.clone())
+                time.clone()
             }
             OcspExt::CrlReasonCode { reason } => {
                 trace!("Encoding crl reason extension");
-                (OCSP_EXT_CRL_REASON_ID, reason.clone())
+                reason.clone()
             }
             OcspExt::InvalidDate { time } => {
                 trace!("Encoding invalid date extension");
-                (OCSP_EXT_INVALID_DATE_ID, time.clone())
+                time.clone()
             }
             OcspExt::ServiceLocator { locator } => {
                 trace!("Encoding service locator extension");
-                (OCSP_EXT_SERVICE_LOCATOR_ID, locator.clone())
+                locator.clone()
             }
             OcspExt::PrefSigAlgs { algs } => {
                 trace!("Encoding preferred signature algorithms extension");
-                (OCSP_EXT_PREF_SIG_ALGS_ID, algs.clone())
+                algs.clone()
             }
             OcspExt::ExtRevocation => {
                 trace!("Encoding extended revocation");
                 // SHALL be NULL per RFC 6960 section 4.4.8
-                (OCSP_EXT_EXTENDED_REVOKE_ID, vec![ASN1_NULL, 0x00])
+                vec![ASN1_NULL, 0x00]
             }
-        };
+        })
+    }
 
-        let mut body = Oid { index: ext_id }.to_der_raw()?;
-        body.extend(asn1_encode_octet(&value)?);
-        let len = asn1_encode_length(body.len())?;
-        let mut v = vec![ASN1_SEQUENCE];
-        v.extend(len);
-        v.extend(body);
-
-        trace!("Extension successfully encoded");
-        Ok(v)
+    /// encode one extension to ASN.1 DER, as not critical
+    ///
+    /// use [OcspExtI::to_der] to write out the critical boolean as well
+    pub fn to_der(&self) -> Result<Bytes, OcspError> {
+        ext_envelope(self.oid_id(), false, &self.value_der()?)
     }
 }
 
-/// extract the extnValue contents of an extension, which is the der of the
-/// extension syntax, skipping the optional critical boolean
-fn extn_value(oneext: &Sequence<'_>) -> Result<Bytes, OcspError> {
+/// extract the critical flag and the extnValue contents of an extension, which
+/// is the der of the extension syntax
+fn extn_value(oneext: &Sequence<'_>) -> Result<(bool, Bytes), OcspError> {
+    let mut critical = false;
     for i in 1..oneext.len() {
         let item = oneext.get(i).map_err(OcspError::Asn1DecodingError)?;
         match item.tag() {
-            ASN1_BOOLEAN => {}
-            ASN1_OCTET => return Ok(item.value().to_vec()),
+            ASN1_BOOLEAN => {
+                // der spells true as a single 0xff byte, any other non zero byte is
+                // tolerated as true
+                critical = item.value().first().is_some_and(|b| *b != 0);
+            }
+            ASN1_OCTET => return Ok((critical, item.value().to_vec())),
             _ => {
                 error!("Provided extension value has tag {}", item.tag());
                 return Err(OcspError::Asn1MismatchError("Extn Value"));
@@ -330,15 +359,9 @@ fn extn_value(oneext: &Sequence<'_>) -> Result<Bytes, OcspError> {
     Err(OcspError::Asn1LengthError("Extn Value"))
 }
 
-/// same as [extn_value], but also verifies the tag of the value carried inside
-/// the extnValue octet string
-fn extn_value_tagged(
-    oneext: &Sequence<'_>,
-    tag: u8,
-    name: &'static str,
-) -> Result<Bytes, OcspError> {
-    let val = extn_value(oneext)?;
-    let obj = DerObject::decode(&val[..]).map_err(OcspError::Asn1DecodingError)?;
+/// verify the tag of the value carried inside the extnValue octet string
+fn check_tag(value: &[u8], tag: u8, name: &'static str) -> Result<(), OcspError> {
+    let obj = DerObject::decode(value).map_err(OcspError::Asn1DecodingError)?;
     if obj.tag() != tag {
         error!(
             "Provided {} value has tag {}, expecting {:#04x}",
@@ -349,7 +372,24 @@ fn extn_value_tagged(
         return Err(OcspError::Asn1MismatchError(name));
     }
 
-    Ok(val)
+    Ok(())
+}
+
+/// build the RFC 5280 extension envelope, a sequence of the extension oid, the
+/// critical boolean and the extnValue octet string wrapping the given syntax der
+fn ext_envelope(ext_id: usize, critical: bool, value: &[u8]) -> Result<Bytes, OcspError> {
+    let mut body = Oid { index: ext_id }.to_der_raw()?;
+    if critical {
+        body.extend(&[ASN1_BOOLEAN, 0x01, 0xff]);
+    }
+    body.extend(asn1_encode_octet(value)?);
+
+    let len = asn1_encode_length(body.len())?;
+    let mut tlv = vec![ASN1_SEQUENCE];
+    tlv.extend(len);
+    tlv.extend(body);
+    trace!("Extension successfully encoded");
+    Ok(tlv)
 }
 
 /// build the CrlID value of RFC 6960 section 4.4.2, a sequence of crlUrl
@@ -416,6 +456,7 @@ mod test {
         let nonce = OcspExtI {
             id: OCSP_EXT_NONCE_ID,
             ext: nonce,
+            critical: false,
         };
         let list = [nonce];
         let v = OcspExtI::list_to_der(&list, ASN1_EXPLICIT_2).unwrap();
@@ -452,9 +493,10 @@ mod test {
     #[test]
     fn ext_revocation_round_trip() {
         let der = OcspExt::ExtRevocation.to_der().unwrap();
-        let (id, ext) = OcspExt::parse_oneext(&der[..]).unwrap();
+        let (id, critical, ext) = OcspExt::parse_oneext(&der[..]).unwrap();
 
         assert_eq!(id, OCSP_EXT_EXTENDED_REVOKE_ID);
+        assert!(!critical);
         assert!(matches!(ext, OcspExt::ExtRevocation));
     }
 
@@ -468,7 +510,7 @@ mod test {
         let critical = hex::decode("301206092b06010505073001090101ff04020500").unwrap();
 
         for ext in &[wrapped, critical] {
-            let (id, parsed) = OcspExt::parse_oneext(ext).unwrap();
+            let (id, _, parsed) = OcspExt::parse_oneext(ext).unwrap();
             assert_eq!(id, OCSP_EXT_EXTENDED_REVOKE_ID);
             assert!(matches!(parsed, OcspExt::ExtRevocation));
         }
@@ -531,7 +573,7 @@ mod test {
 
         for ext in exts {
             let der = ext.to_der().unwrap();
-            let (_, parsed) = OcspExt::parse_oneext(&der[..]).unwrap();
+            let (_, _, parsed) = OcspExt::parse_oneext(&der[..]).unwrap();
             assert_eq!(ext, parsed, "{}", hex::encode(&der));
         }
     }
@@ -577,11 +619,12 @@ mod test {
         let der =
             hex::decode("302206092b06010505073001020101ff0412041000000000000000000000000000000000")
                 .unwrap();
-        let (id, ext) = OcspExt::parse_oneext(&der[..]).unwrap();
+        let (id, critical, ext) = OcspExt::parse_oneext(&der[..]).unwrap();
 
         let mut nonce = vec![0x04, 0x10];
         nonce.extend(vec![0u8; 16]);
         assert_eq!(id, OCSP_EXT_NONCE_ID);
+        assert!(critical);
         assert_eq!(ext, OcspExt::Nonce { nonce });
     }
 
@@ -592,5 +635,47 @@ mod test {
         // SEQUENCE { OID id-pkix-ocsp-archive-cutoff, OCTET STRING { INTEGER } }
         let der = hex::decode("301206092b060105050730010604050203010203").unwrap();
         let _ = OcspExt::parse_oneext(&der[..]).unwrap();
+    }
+
+    /// a critical extension is written back out with its boolean, and reading it
+    /// back keeps the flag
+    #[test]
+    fn critical_round_trip() {
+        let ext = OcspExtI {
+            id: OCSP_EXT_ARCHIVE_CUTOFF_ID,
+            ext: OcspExt::ArchiveCutoff {
+                time: GeneralizedTime::new(2021, 1, 12, 3, 26, 43)
+                    .unwrap()
+                    .to_der_utc()
+                    .unwrap(),
+            },
+            critical: true,
+        };
+        let der = ext.to_der().unwrap();
+
+        // the boolean sits between the oid and the extnValue, per RFC 5280
+        assert_eq!(
+            &der[2..13],
+            &[0x06, 0x09, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x06]
+        );
+        assert_eq!(&der[13..16], &[0x01, 0x01, 0xff]);
+        // the syntax on its own is encoded as not critical
+        assert_eq!(ext.ext.to_der().unwrap()[13..15], [0x04, 0x11]);
+
+        // SEQUENCE OF Extension holding the one critical extension
+        let mut list = vec![0x30, der.len() as u8];
+        list.extend(&der);
+
+        let parsed = OcspExtI::parse(&list[..]).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].critical);
+        assert_eq!(parsed[0].ext, ext.ext);
+
+        let mut expect = vec![ASN1_EXPLICIT_2, list.len() as u8];
+        expect.extend(&list);
+        assert_eq!(
+            expect,
+            OcspExtI::list_to_der(&parsed, ASN1_EXPLICIT_2).unwrap()
+        );
     }
 }
