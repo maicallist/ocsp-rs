@@ -35,6 +35,15 @@ pub(crate) fn d2i_oid(oid_dot: &str) -> Option<Oid> {
     }
 }
 
+/// whether an oid is an ecdsa-with-SHA2 signature algorithm, whose
+/// `AlgorithmIdentifier` parameters field MUST be absent (RFC 5758 section 3)
+pub(crate) fn is_ecdsa_sig_alg(oid: &Oid) -> bool {
+    matches!(
+        oid.index,
+        ALGO_SHA256_WITH_ECDSA_ENCRYPTION_ID | ALGO_SHA384_WITH_ECDSA_ENCRYPTION_ID
+    )
+}
+
 /// oid internal to bytes
 pub fn i2b_oid(oid: &Oid) -> Result<&'static [u8], OcspError> {
     debug!("Oid {:?} to bytes", oid);
@@ -83,7 +92,7 @@ pub const OCSP_EXT_ARCHIVE_CUTOFF_NAME: &str = "id-pkix-ocsp 6";
 // crl entry 1
 pub(crate) const OCSP_EXT_CRL_REASON_ID: usize = 4;
 /// ocsp crl reason extension bytes in DER
-pub const OCSP_EXT_CRL_REASON_HEX: [u8; 4] = [0x02, 0x05, 0x1d, 0x15];
+pub const OCSP_EXT_CRL_REASON_HEX: [u8; 3] = [0x55, 0x1d, 0x15];
 /// ocsp crl reason extension name dot notation
 pub const OCSP_EXT_CRL_REASON_DOT: &str = "2.5.29.21";
 /// ocsp crl reason extension name asn1 notation
@@ -92,7 +101,7 @@ pub const OCSP_EXT_CRL_REASON_NAME: &str = "id-ce 21";
 // crl entry 2
 pub(crate) const OCSP_EXT_INVALID_DATE_ID: usize = 5;
 /// ocsp invalid date extension bytes in DER
-pub const OCSP_EXT_INVALID_DATE_HEX: [u8; 4] = [0x02, 0x05, 0x1d, 0x18];
+pub const OCSP_EXT_INVALID_DATE_HEX: [u8; 3] = [0x55, 0x1d, 0x18];
 /// ocsp invalid date extension name dot notation
 pub const OCSP_EXT_INVALID_DATE_DOT: &str = "2.5.29.24";
 /// ocsp invalid date extension name asn1 notation
@@ -171,11 +180,39 @@ pub const ALGO_SHA256_WITH_ECDSA_ENCRYPTION_DOT: &str = "1.2.840.10045.4.3.2";
 pub const ALGO_SHA256_WITH_ECDSA_ENCRYPTION_NAME: &str =
     "{iso(1) member-body(2) us(840) ansi-x962(10045) signatures(4) ecdsa-with-SHA2(3) ecdsa-with-SHA256(2)}";
 
+pub(crate) const ALGO_SHA384_WITH_ECDSA_ENCRYPTION_ID: usize = 14;
+/// ecdsa-with-SHA384 (P-384) bytes in DER
+pub const ALGO_SHA384_WITH_ECDSA_ENCRYPTION_HEX: [u8; 8] =
+    [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+///dot notation
+pub const ALGO_SHA384_WITH_ECDSA_ENCRYPTION_DOT: &str = "1.2.840.10045.4.3.3";
+///asn1 notation
+pub const ALGO_SHA384_WITH_ECDSA_ENCRYPTION_NAME: &str =
+    "{iso(1) member-body(2) us(840) ansi-x962(10045) signatures(4) ecdsa-with-SHA2(3) ecdsa-with-SHA384(3)}";
+
+pub(crate) const ALGO_SHA256_ID: usize = 15;
+/// sha256 bytes in DER
+pub const ALGO_SHA256_HEX: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+/// sha256 dot notation
+pub const ALGO_SHA256_DOT: &str = "2.16.840.1.101.3.4.2.1";
+/// sha256 asn1 notation
+pub const ALGO_SHA256_NAME: &str =
+    "{joint-iso-itu-t(2) country(16) us(840) organization(1) gov(101) csor(3) nistAlgorithm(4) hashAlgs(2) sha256(1)}";
+
+pub(crate) const ALGO_SHA384_ID: usize = 16;
+/// sha384 bytes in DER
+pub const ALGO_SHA384_HEX: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+/// sha384 dot notation
+pub const ALGO_SHA384_DOT: &str = "2.16.840.1.101.3.4.2.2";
+/// sha384 asn1 notation
+pub const ALGO_SHA384_NAME: &str =
+    "{joint-iso-itu-t(2) country(16) us(840) organization(1) gov(101) csor(3) nistAlgorithm(4) hashAlgs(2) sha384(2)}";
+
 /// NOT the number of OID, highest num in OID_MAX  
 /// eg.  
 /// oid_map contains 4 algos [0..3]  
 /// OID_MAX_ID = 3
-pub(crate) const OID_MAX_ID: usize = 13;
+pub(crate) const OID_MAX_ID: usize = 16;
 
 lazy_static! {
     /// search oid index by oid binary
@@ -194,12 +231,15 @@ lazy_static! {
         (OCSP_RESPONSE_BASIC_HEX.to_vec(), OCSP_RESPONSE_BASIC_ID),
         (ALGO_SHA256_WITH_RSA_ENCRYPTION_HEX.to_vec(), ALGO_SHA256_WITH_RSA_ENCRYPTION_ID),
         (ALGO_SHA256_WITH_ECDSA_ENCRYPTION_HEX.to_vec(), ALGO_SHA256_WITH_ECDSA_ENCRYPTION_ID),
+        (ALGO_SHA384_WITH_ECDSA_ENCRYPTION_HEX.to_vec(), ALGO_SHA384_WITH_ECDSA_ENCRYPTION_ID),
+        (ALGO_SHA256_HEX.to_vec(), ALGO_SHA256_ID),
+        (ALGO_SHA384_HEX.to_vec(), ALGO_SHA384_ID),
     ]
     .into_iter()
     .collect();
 
     /// list of ocsp extension oid names
-    pub static ref OCSP_OID_NAME_LIST: [&'static str; 14] = [
+    pub static ref OCSP_OID_NAME_LIST: [&'static str; 17] = [
         OCSP_EXT_NONCE_NAME,
         OCSP_EXT_CRLREF_NAME,
         OCSP_EXT_RESP_TYPE_NAME,
@@ -214,10 +254,13 @@ lazy_static! {
         OCSP_RESPONSE_BASIC_NAME,
         ALGO_SHA256_WITH_RSA_ENCRYPTION_NAME,
         ALGO_SHA256_WITH_ECDSA_ENCRYPTION_NAME,
+        ALGO_SHA384_WITH_ECDSA_ENCRYPTION_NAME,
+        ALGO_SHA256_NAME,
+        ALGO_SHA384_NAME,
     ];
 
     /// list of ocsp extension oid in num dot format
-    pub static ref OCSP_OID_DOT_LIST: [&'static str; 14] = [
+    pub static ref OCSP_OID_DOT_LIST: [&'static str; 17] = [
         OCSP_EXT_NONCE_DOT,
         OCSP_EXT_CRLREF_DOT,
         OCSP_EXT_RESP_TYPE_DOT,
@@ -232,10 +275,13 @@ lazy_static! {
         OCSP_RESPONSE_BASIC_DOT,
         ALGO_SHA256_WITH_RSA_ENCRYPTION_DOT,
         ALGO_SHA256_WITH_ECDSA_ENCRYPTION_DOT,
+        ALGO_SHA384_WITH_ECDSA_ENCRYPTION_DOT,
+        ALGO_SHA256_DOT,
+        ALGO_SHA384_DOT,
     ];
 
     /// list of ocsp extension oid in bytes
-    pub static ref OCSP_OID_HEX_LIST: [Bytes; 14] = [
+    pub static ref OCSP_OID_HEX_LIST: [Bytes; 17] = [
         OCSP_EXT_NONCE_HEX.to_vec(),
         OCSP_EXT_CRLREF_HEX.to_vec(),
         OCSP_EXT_RESP_TYPE_HEX.to_vec(),
@@ -250,6 +296,9 @@ lazy_static! {
         OCSP_RESPONSE_BASIC_HEX.to_vec(),
         ALGO_SHA256_WITH_RSA_ENCRYPTION_HEX.to_vec(),
         ALGO_SHA256_WITH_ECDSA_ENCRYPTION_HEX.to_vec(),
+        ALGO_SHA384_WITH_ECDSA_ENCRYPTION_HEX.to_vec(),
+        ALGO_SHA256_HEX.to_vec(),
+        ALGO_SHA384_HEX.to_vec(),
     ];
 }
 
@@ -271,5 +320,77 @@ mod test {
         let dot = "this does not exists, obviously";
         let oid = d2i_oid(dot);
         assert!(oid.is_none());
+    }
+
+    // test ecdsa signature algorithms (P-256 and P-384) are registered
+    #[test]
+    fn test_ecdsa_sig_algs() {
+        let p256 = Oid::new_from_dot(ALGO_SHA256_WITH_ECDSA_ENCRYPTION_DOT).unwrap();
+        assert_eq!(p256.index, ALGO_SHA256_WITH_ECDSA_ENCRYPTION_ID);
+        assert_eq!(
+            i2b_oid(&p256).unwrap().to_vec(),
+            ALGO_SHA256_WITH_ECDSA_ENCRYPTION_HEX.to_vec()
+        );
+
+        let p384 = Oid::new_from_dot(ALGO_SHA384_WITH_ECDSA_ENCRYPTION_DOT).unwrap();
+        assert_eq!(p384.index, ALGO_SHA384_WITH_ECDSA_ENCRYPTION_ID);
+        assert_eq!(
+            i2b_oid(&p384).unwrap().to_vec(),
+            ALGO_SHA384_WITH_ECDSA_ENCRYPTION_HEX.to_vec()
+        );
+
+        assert!(is_ecdsa_sig_alg(&p256));
+        assert!(is_ecdsa_sig_alg(&p384));
+        assert!(!is_ecdsa_sig_alg(
+            &Oid::new_from_dot(ALGO_SHA256_WITH_RSA_ENCRYPTION_DOT).unwrap()
+        ));
+    }
+
+    // test sha256 and sha384 hash algorithms are registered
+    #[test]
+    fn test_hash_algs() {
+        let sha256 = Oid {
+            index: ALGO_SHA256_ID,
+        };
+        let sha384 = Oid {
+            index: ALGO_SHA384_ID,
+        };
+
+        assert_eq!(Oid::new_from_dot(ALGO_SHA256_DOT).unwrap(), sha256);
+        assert_eq!(i2b_oid(&sha256).unwrap().to_vec(), ALGO_SHA256_HEX.to_vec());
+
+        assert_eq!(Oid::new_from_dot(ALGO_SHA384_DOT).unwrap(), sha384);
+        assert_eq!(i2b_oid(&sha384).unwrap().to_vec(), ALGO_SHA384_HEX.to_vec());
+
+        // hash algorithm identifiers are not signature algorithms
+        assert!(!is_ecdsa_sig_alg(&sha256));
+        assert!(!is_ecdsa_sig_alg(&sha384));
+    }
+    // the internal id indexes the oid lists, so every list must stay in id order
+    #[test]
+    fn test_oid_list_alignment() {
+        assert_eq!(OCSP_OID_NAME_LIST.len(), OID_MAX_ID + 1);
+        assert_eq!(OCSP_OID_DOT_LIST.len(), OID_MAX_ID + 1);
+        assert_eq!(OCSP_OID_HEX_LIST.len(), OID_MAX_ID + 1);
+
+        for id in 0..=OID_MAX_ID {
+            let oid = Oid { index: id };
+            assert_eq!(
+                d2i_oid(OCSP_OID_DOT_LIST[id]),
+                Some(oid.clone()),
+                "dot list entry {} is misaligned",
+                id
+            );
+            assert_eq!(
+                b2i_oid(&OCSP_OID_HEX_LIST[id]),
+                Some(id),
+                "bytes list entry {} is misaligned",
+                id
+            );
+            assert_eq!(
+                i2b_oid(&oid).unwrap().to_vec(),
+                OCSP_OID_HEX_LIST[id].to_vec()
+            );
+        }
     }
 }

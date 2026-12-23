@@ -250,7 +250,15 @@ impl ResponderId {
         }
     }
 
-    /// encode to ASN.1, by name unimplemented!
+    /// create new responder id by name, name is the der of the issuer name
+    pub fn new_by_name(name: &[u8]) -> Self {
+        ResponderId {
+            id_by: ResponderType::BY_NAME,
+            id: name.to_vec(),
+        }
+    }
+
+    /// encode to ASN.1
     // example by name
     // a1 56
     //  30 54
@@ -265,8 +273,12 @@ impl ResponderId {
         let mut v = vec![];
         match self.id_by {
             ResponderType::BY_NAME => {
-                // FIXME:
-                unimplemented!()
+                // byName is [1] EXPLICIT Name, the id already holds the der of
+                // the name, which this crate does not decompose
+                let len = asn1_encode_length(self.id.len())?;
+                v.push(ASN1_EXPLICIT_1);
+                v.extend(len);
+                v.extend(self.id.clone());
             }
             ResponderType::BY_KEY_HASH => {
                 let len = asn1_encode_length(self.id.len())?;
@@ -376,7 +388,7 @@ impl BasicResponse {
         let mut v = vec![];
 
         v.extend(self.tbs_resp_data.to_der()?);
-        v.extend(self.signature_algo.to_der_with_null()?);
+        v.extend(self.signature_algo.to_der_sig_alg()?);
         let mut pad = vec![0x00u8];
         pad.extend(&self.signature);
         v.extend(asn1_encode_bit_string(&pad)?);
@@ -544,7 +556,10 @@ impl OcspResponse {
 
 #[cfg(test)]
 mod test {
-    use crate::oid::{ALGO_SHA1_DOT, ALGO_SHA1_WITH_RSA_ENCRYPTION_DOT, OCSP_RESPONSE_BASIC_DOT};
+    use crate::oid::{
+        ALGO_SHA1_DOT, ALGO_SHA1_WITH_RSA_ENCRYPTION_DOT, ALGO_SHA256_WITH_ECDSA_ENCRYPTION_DOT,
+        ALGO_SHA384_WITH_ECDSA_ENCRYPTION_DOT, OCSP_RESPONSE_BASIC_DOT,
+    };
     use tracing_subscriber::{layer::SubscriberExt, EnvFilter, Registry};
 
     use super::*;
@@ -793,6 +808,83 @@ mod test {
         ];
 
         assert_eq!(c, v);
+    }
+
+    /// basic response signed with ecdsa, for both P-256 and P-384
+    /// the signature algorithm parameters field must be absent (RFC 5758)
+    #[test]
+    fn basic_resp_ecdsa_to_der() {
+        fn resp_data() -> ResponseData {
+            let key = [
+                0x36, 0x6f, 0x35, 0xfb, 0xef, 0x16, 0xc6, 0xba, 0x8a, 0x31, 0x83, 0x42, 0x6d, 0x97,
+                0xba, 0x89, 0x4d, 0x55, 0x6e, 0x91,
+            ];
+            let id = ResponderId::new_key_hash(&key);
+            let produce = GeneralizedTime::new(2021, 1, 12, 3, 26, 43).unwrap();
+            let hash = Oid::new_from_dot(ALGO_SHA1_DOT).unwrap();
+            let name = vec![
+                0x69, 0x4d, 0x18, 0xa9, 0xbe, 0x42, 0xf7, 0x80, 0x26, 0x14, 0xd4, 0x84, 0x4f, 0x23,
+                0x60, 0x14, 0x78, 0xb7, 0x88, 0x20,
+            ];
+            let issuer_key = vec![
+                0x39, 0x7b, 0xe0, 0x02, 0xa2, 0xf5, 0x71, 0xfd, 0x80, 0xdc, 0xeb, 0x52, 0xa1, 0x7a,
+                0x7f, 0x8b, 0x63, 0x2b, 0xe7, 0x55,
+            ];
+            let sn = vec![0x41, 0x30, 0x09, 0x83, 0x33, 0x1f, 0x9d, 0x4f];
+            let certid = CertId::new(hash, &name, &issuer_key, &sn);
+            let this_update = GeneralizedTime::new(2021, 1, 12, 3, 26, 43).unwrap();
+
+            let one = OneResp {
+                cid: certid,
+                cert_status: CertStatus::new(CertStatusCode::Good, None),
+                this_update,
+                next_update: None,
+                one_resp_ext: None,
+            };
+
+            ResponseData::new(id, produce, vec![one], None)
+        }
+
+        // dot notation of the algorithm and its expected AlgorithmIdentifier
+        let ecdsa_algs = vec![
+            // ecdsa-with-SHA256, used with P-256 keys
+            (
+                ALGO_SHA256_WITH_ECDSA_ENCRYPTION_DOT,
+                vec![
+                    0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
+                ],
+            ),
+            // ecdsa-with-SHA384, used with P-384 keys
+            (
+                ALGO_SHA384_WITH_ECDSA_ENCRYPTION_DOT,
+                vec![
+                    0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03,
+                ],
+            ),
+        ];
+
+        for (dot, alg_id) in ecdsa_algs {
+            let oid = Oid::new_from_dot(dot).unwrap();
+            let basic = BasicResponse::new(resp_data(), oid, vec![0x00], None);
+            let v = basic.to_der().unwrap();
+
+            assert!(
+                v.windows(alg_id.len()).any(|w| w == alg_id),
+                "{} missing from {}",
+                dot,
+                hex::encode(&v)
+            );
+
+            // parameters must be absent, not NULL
+            let mut with_null = alg_id.clone();
+            with_null.extend_from_slice(&[0x05, 0x00]);
+            assert!(
+                !v.windows(with_null.len()).any(|w| w == with_null),
+                "{} must not be followed by NULL in {}",
+                dot,
+                hex::encode(&v)
+            );
+        }
     }
 
     /// response data to ASN.1 DER
@@ -1127,5 +1219,25 @@ mod test {
         let reg = Registry::default().with(env_layer).with(fmt_layer);
         tracing_log::LogTracer::init().unwrap();
         tracing::subscriber::set_global_default(reg).unwrap();
+    }
+    /// responder id by name is wrapped in explicit tag 1, the vector documented
+    /// on to_der
+    #[test]
+    fn responder_by_name_to_der() {
+        let name = vec![
+            0x30, 0x54, 0x31, 0x0b, 0x30, 0x09, 0x06, 0x03, 0x55, 0x04, 0x06, 0x13, 0x02, 0x41,
+            0x55, 0x31, 0x13, 0x30, 0x11, 0x06, 0x03, 0x55, 0x04, 0x08, 0x0c, 0x0a, 0x53, 0x6f,
+            0x6d, 0x65, 0x2d, 0x53, 0x74, 0x61, 0x74, 0x65, 0x31, 0x21, 0x30, 0x1f, 0x06, 0x03,
+            0x55, 0x04, 0x0a, 0x0c, 0x18, 0x49, 0x6e, 0x74, 0x65, 0x72, 0x6e, 0x65, 0x74, 0x20,
+            0x57, 0x69, 0x64, 0x67, 0x69, 0x74, 0x73, 0x20, 0x50, 0x74, 0x79, 0x20, 0x4c, 0x74,
+            0x64, 0x31, 0x0d, 0x30, 0x0b, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x04, 0x4f, 0x43,
+            0x53, 0x50,
+        ];
+        let id = ResponderId::new_by_name(&name);
+        let v = id.to_der().unwrap();
+
+        let mut c = vec![0xa1, 0x56];
+        c.extend(&name);
+        assert_eq!(c, v);
     }
 }

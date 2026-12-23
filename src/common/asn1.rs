@@ -9,7 +9,7 @@ use chrono::{Datelike, Timelike};
 use tracing::{error, trace};
 
 use crate::err::OcspError;
-use crate::oid::{b2i_oid, d2i_oid, i2b_oid};
+use crate::oid::{b2i_oid, d2i_oid, i2b_oid, is_ecdsa_sig_alg};
 
 /// Aliasing `Vec<u8>` with Bytes
 pub type Bytes = Vec<u8>;
@@ -40,6 +40,9 @@ pub(crate) const ASN1_GENERALIZED_TIME: u8 = 0x18;
 pub(crate) const ASN1_ENUMERATED: u8 = 0x0a;
 /// ASN.1 bit string
 pub(crate) const ASN1_BIT_STRING: u8 = 0x03;
+
+/// ASN.1 boolean
+pub(crate) const ASN1_BOOLEAN: u8 = 0x01;
 
 /// Allowing byte data to be converted to [Sequence](https://docs.rs/asn1_der/0.7.2/asn1_der/typed/struct.Sequence.html)
 pub trait TryIntoSequence<'d> {
@@ -115,6 +118,26 @@ pub(crate) fn asn1_encode_bit_string(data: &[u8]) -> Result<Bytes, OcspError> {
     let len = asn1_encode_length(data.len())?;
     tlv.extend(len);
     tlv.extend(data);
+    Ok(tlv)
+}
+
+/// Packing an explicitly tagged value into ASN.1 DER
+/// the outer context tag wraps a complete tlv of the inner tag, as used by
+/// `[0] EXPLICIT` style optional components
+pub(crate) fn asn1_encode_explicit(
+    tag: u8,
+    inner_tag: u8,
+    content: &[u8],
+) -> Result<Bytes, OcspError> {
+    let mut inner = vec![inner_tag];
+    let len = asn1_encode_length(content.len())?;
+    inner.extend(len);
+    inner.extend(content);
+
+    let mut tlv = vec![tag];
+    let len = asn1_encode_length(inner.len())?;
+    tlv.extend(len);
+    tlv.extend(inner);
     Ok(tlv)
 }
 
@@ -201,28 +224,37 @@ pub struct Oid {
 
 impl Oid {
     /// get oid from raw bytes
+    ///
+    /// Accepts an `AlgorithmIdentifier` with the parameters field absent
+    /// (required for ecdsa-with-SHA2 by RFC 5758) as well as one followed by NULL
     pub fn parse(oid: &[u8]) -> Result<Self, OcspError> {
         let oid_hex = hex::encode(oid);
         trace!("Parsing oid {}", oid_hex);
         let s = oid.try_into()?;
 
-        if s.len() != 2 {
+        if !(1..=2).contains(&s.len()) {
             error!(
-                "Provided oid contains {} items in sequence, expecting 2",
+                "Provided oid contains {} items in sequence, expecting 1 or 2",
                 s.len()
             );
             return Err(OcspError::Asn1LengthError("OID"));
         }
 
         let id = s.get(0).map_err(OcspError::Asn1DecodingError)?;
-        let nil = s.get(1).map_err(OcspError::Asn1DecodingError)?;
-        if id.tag() != ASN1_OID || nil.tag() != ASN1_NULL {
-            error!(
-                "Provided oid sequence tags are {} and {}, expecting 0x06 and 0x05",
-                id.tag(),
-                nil.tag()
-            );
+        if id.tag() != ASN1_OID {
+            error!("Provided oid sequence tag is {}, expecting 0x06", id.tag());
             return Err(OcspError::Asn1MismatchError("OID"));
+        }
+        // the second item, when present, is the parameters field, which must be NULL
+        if s.len() == 2 {
+            let nil = s.get(1).map_err(OcspError::Asn1DecodingError)?;
+            if nil.tag() != ASN1_NULL {
+                error!(
+                    "Provided oid parameters tag is {}, expecting 0x05",
+                    nil.tag()
+                );
+                return Err(OcspError::Asn1MismatchError("OID"));
+            }
         }
 
         let u = match b2i_oid(id.value()) {
@@ -256,6 +288,32 @@ impl Oid {
 
         trace!("Internal oid {} successfully encoded", self.index);
         Ok(tlv_seq_oid)
+    }
+
+    /// encode to ASN.1 DER with the parameters field absent
+    pub fn to_der_without_null(&self) -> Result<Bytes, OcspError> {
+        trace!("Encoding oid without parameters index {}", self.index);
+        let tlv_oid = self.to_der_raw()?;
+        let len_seq = asn1_encode_length(tlv_oid.len())?;
+        let mut tlv_seq_oid = vec![ASN1_SEQUENCE];
+        tlv_seq_oid.extend(len_seq);
+        tlv_seq_oid.extend(tlv_oid);
+
+        trace!("Internal oid {} successfully encoded", self.index);
+        Ok(tlv_seq_oid)
+    }
+
+    /// encode a signature algorithm identifier to ASN.1 DER
+    ///
+    /// ecdsa-with-SHA2 algorithms (P-256 with SHA-256, P-384 with SHA-384) take no
+    /// parameters, so the parameters field is absent, as RFC 5758 section 3 requires.
+    /// Other algorithms keep the trailing NULL
+    pub fn to_der_sig_alg(&self) -> Result<Bytes, OcspError> {
+        if is_ecdsa_sig_alg(self) {
+            self.to_der_without_null()
+        } else {
+            self.to_der_with_null()
+        }
     }
 
     /// encode to ASN.1 DER
@@ -373,7 +431,11 @@ impl CertId {
 mod test {
     use hex::FromHex;
 
-    use crate::oid::{ALGO_SHA1_DOT, OCSP_EXT_CRL_REASON_DOT, OCSP_EXT_CRL_REASON_ID};
+    use crate::oid::{
+        ALGO_SHA1_DOT, ALGO_SHA256_DOT, ALGO_SHA256_WITH_RSA_ENCRYPTION_DOT, ALGO_SHA384_DOT,
+        ALGO_SHA384_WITH_ECDSA_ENCRYPTION_DOT, ALGO_SHA384_WITH_ECDSA_ENCRYPTION_ID,
+        OCSP_EXT_CRL_REASON_DOT, OCSP_EXT_CRL_REASON_ID,
+    };
 
     use super::*;
 
@@ -478,6 +540,28 @@ mod test {
         assert_eq!(c, v);
     }
 
+    /// certid hashed with sha256 or sha384 can be encoded and parsed back
+    #[test]
+    fn certid_hash_alg_round_trip() {
+        let name = vec![
+            0x69, 0x4d, 0x18, 0xa9, 0xbe, 0x42, 0xf7, 0x80, 0x26, 0x14, 0xd4, 0x84, 0x4f, 0x23,
+            0x60, 0x14, 0x78, 0xb7, 0x88, 0x20,
+        ];
+        let key = vec![
+            0x39, 0x7b, 0xe0, 0x02, 0xa2, 0xf5, 0x71, 0xfd, 0x80, 0xdc, 0xeb, 0x52, 0xa1, 0x7a,
+            0x7f, 0x8b, 0x63, 0x2b, 0xe7, 0x55,
+        ];
+        let sn = vec![0x41, 0x30, 0x09, 0x83, 0x33, 0x1f, 0x9d, 0x4f];
+
+        for dot in &[ALGO_SHA256_DOT, ALGO_SHA384_DOT] {
+            let certid = CertId::new(Oid::new_from_dot(dot).unwrap(), &name, &key, &sn);
+            let der = certid.to_der().unwrap();
+            let parsed = CertId::parse(&der[..]).unwrap();
+            assert_eq!(certid, parsed);
+            assert_eq!(parsed.hash_algo, Oid::new_from_dot(dot).unwrap());
+        }
+    }
+
     /// test oid to ASN.1 DER
     #[test]
     fn oid_to_der() {
@@ -487,6 +571,41 @@ mod test {
             vec![0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00],
             v
         );
+    }
+
+    /// ecdsa signature algorithm identifiers carry no parameters
+    #[test]
+    fn ecdsa_sig_alg_to_der() {
+        let oid = Oid::new_from_dot(ALGO_SHA384_WITH_ECDSA_ENCRYPTION_DOT).unwrap();
+        let v = oid.to_der_sig_alg().unwrap();
+        assert_eq!(
+            vec![0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03],
+            v
+        );
+    }
+
+    /// rsa signature algorithm identifiers keep the trailing NULL
+    #[test]
+    fn rsa_sig_alg_to_der() {
+        let oid = Oid::new_from_dot(ALGO_SHA256_WITH_RSA_ENCRYPTION_DOT).unwrap();
+        let v = oid.to_der_sig_alg().unwrap();
+        assert_eq!(
+            vec![
+                0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05,
+                0x00
+            ],
+            v
+        );
+    }
+
+    /// parse an algorithm identifier with the parameters field absent
+    #[test]
+    fn parse_oid_without_null() {
+        // SEQUENCE { OID ecdsa-with-SHA384 }
+        let oid_hex = "300a06082a8648ce3d040303";
+        let oid_v8 = hex::decode(oid_hex).unwrap();
+        let oid = Oid::parse(&oid_v8[..]).unwrap();
+        assert_eq!(oid.index, ALGO_SHA384_WITH_ECDSA_ENCRYPTION_ID);
     }
 
     /// test oid dot notation to internal

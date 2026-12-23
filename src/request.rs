@@ -3,12 +3,12 @@
 use std::{collections::HashMap, vec};
 
 use asn1_der::DerObject;
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, error, trace};
 
 use crate::common::{
     asn1::{
         asn1_encode_length, Bytes, CertId, Oid, TryIntoSequence, ASN1_BIT_STRING, ASN1_EXPLICIT_0,
-        ASN1_EXPLICIT_1, ASN1_EXPLICIT_2, ASN1_IA5STRING, ASN1_SEQUENCE,
+        ASN1_EXPLICIT_1, ASN1_EXPLICIT_2, ASN1_IA5STRING, ASN1_INTEGER, ASN1_SEQUENCE,
     },
     ocsp::OcspExtI,
 };
@@ -99,13 +99,12 @@ impl OneReq {
     }
 }
 
-/// RFC 6960 TBSRequest  
-/// version is omitted as data produced from OpenSSL doesn't contain version  
-/// REVIEW: omit version in tbs request
+/// RFC 6960 TBSRequest
 #[derive(Debug)]
 pub struct TBSRequest {
-    // explicit tag 0
-    // version: u8,
+    /// version is OPTIONAL and defaults to v1, explicit 0, the content bytes of
+    /// the integer, None when the request leaves it out
+    pub version: Option<Bytes>,
     /// requestorName is OPTIONAL and indicates the name of the OCSP requestor.
     /// explicit 1
     pub requestor_name: Option<Bytes>,
@@ -122,6 +121,7 @@ impl TBSRequest {
         trace!("Parsing tbsrequest {}", hex::encode(tbs));
         let mut name = None;
         let mut ext = None;
+        let mut version = None;
         let mut req: Vec<OneReq> = Vec::new();
 
         let s = tbs.try_into()?;
@@ -130,8 +130,17 @@ impl TBSRequest {
             let tbs_item = s.get(i).map_err(OcspError::Asn1DecodingError)?;
             match tbs_item.tag() {
                 ASN1_EXPLICIT_0 => {
-                    warn!("Version in TBS REQUEST is defined in RFC but yet implemented");
-                    unimplemented!()
+                    trace!("Found tbs request version");
+                    let val = tbs_item.value();
+                    let val = DerObject::decode(val).map_err(OcspError::Asn1DecodingError)?;
+                    if val.tag() != ASN1_INTEGER {
+                        error!(
+                            "Provided tbs request version tag is {}, expecting 0x02",
+                            val.tag()
+                        );
+                        return Err(OcspError::Asn1MismatchError("TBS request version"));
+                    }
+                    version = Some(val.value().to_vec());
                 }
                 ASN1_EXPLICIT_1 => {
                     trace!("Found requestor name");
@@ -168,6 +177,7 @@ impl TBSRequest {
 
         trace!("Tbs request successfully decoded");
         Ok(TBSRequest {
+            version,
             requestor_name: name,
             request_list: req,
             request_ext: ext,
@@ -200,33 +210,39 @@ impl Signature {
         trace!("Raw signature: {}", hex::encode(sig));
         let s = sig.try_into()?;
 
-        let oid;
-        let signature;
+        if !(2..=3).contains(&s.len()) {
+            return Err(OcspError::Asn1LengthError("SIGNATURE"));
+        }
 
-        match s.len() {
-            2 => {
-                let id = s.get(0).map_err(OcspError::Asn1DecodingError)?;
-                oid = Oid::parse(id.raw())?;
+        let id = s.get(0).map_err(OcspError::Asn1DecodingError)?;
+        let oid = Oid::parse(id.raw())?;
 
-                let raw = s.get(1).map_err(OcspError::Asn1DecodingError)?;
-                if raw.tag() != ASN1_BIT_STRING {
-                    return Err(OcspError::Asn1MismatchError("SIGNATURE"));
-                }
-                signature = raw.value().to_vec();
+        let raw = s.get(1).map_err(OcspError::Asn1DecodingError)?;
+        if raw.tag() != ASN1_BIT_STRING {
+            return Err(OcspError::Asn1MismatchError("SIGNATURE"));
+        }
+        let signature = raw.value().to_vec();
+
+        // certs [0] EXPLICIT SEQUENCE OF Certificate OPTIONAL, kept as der,
+        // this crate does not model certificates
+        let mut certs = None;
+        if s.len() == 3 {
+            let provided = s.get(2).map_err(OcspError::Asn1DecodingError)?;
+            if provided.tag() != ASN1_EXPLICIT_0 {
+                error!(
+                    "Provided signature certs tag is {}, expecting 0xa0",
+                    provided.tag()
+                );
+                return Err(OcspError::Asn1MismatchError("SIGNATURE CERTS"));
             }
-            3 => {
-                warn!("Signature CERT is defined in RFC but yet implemented");
-                unimplemented!()
-            }
-            _ => return Err(OcspError::Asn1LengthError("SIGNATURE")),
+            certs = Some(provided.raw().to_vec());
         }
 
         trace!("Ocsp request signature successfully decoded");
         Ok(Signature {
             signing_algo: oid,
             signature,
-            // unimplemented 3
-            certs: None,
+            certs,
         })
     }
 }
@@ -332,7 +348,7 @@ mod test {
 
     use crate::oid::i2b_oid;
 
-    use super::{CertId, OcspRequest, Oid, OneReq, TBSRequest};
+    use super::{CertId, OcspRequest, Oid, OneReq, Signature, TBSRequest};
 
     // init log
     #[allow(dead_code)]
@@ -567,5 +583,26 @@ mod test {
         let oid_hex = "300a06052b0e03021a0201ff";
         let oid_v8 = hex::decode(oid_hex).unwrap();
         let _ = Oid::parse(&oid_v8[..]).unwrap();
+    }
+    /// a tbs request carrying an explicit version parses, the integer content is
+    /// kept as der
+    #[test]
+    fn parse_tbs_version() {
+        let tbs_hex = "3071a003020100304530433041300906052b0e03021a05000414694d18a9be42f7802614d4844f23601478b788200414397be002a2f571fd80dceb52a17a7f8b632be75502086378e51d448ff46da2233021301f06092b0601050507300102041204101cfc8fa3f5e15ed760707bc46670559b";
+        let tbs_v8 = hex::decode(tbs_hex).unwrap();
+        let tbs = TBSRequest::parse(&tbs_v8[..]).unwrap();
+
+        assert_eq!(tbs.version, Some(vec![0x00]));
+        assert_eq!(tbs.request_list.len(), 1);
+    }
+
+    /// the optional certs of a signed request are kept as der
+    #[test]
+    fn parse_signature_certs() {
+        let sig_hex = "301c300d06092a864886f70d0101050500030300abcda006300405000500";
+        let sig_v8 = hex::decode(sig_hex).unwrap();
+        let sig = Signature::parse(&sig_v8[..]).unwrap();
+
+        assert_eq!(sig.certs, Some(hex::decode("a006300405000500").unwrap()));
     }
 }
